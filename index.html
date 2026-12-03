@@ -3779,6 +3779,7 @@ function tkdRenderDebt(body){
     <button class="btn btn-g" style="font-size:12px;padding:6px 12px" onclick="tkdExportDebt('')">📊 Unduh Excel semua vendor</button>
     <span class="msub">Pembayaran dialokasikan ke bulan <b>terlama</b> lebih dulu.</span>
   </div>`;
+  h+=tkdPrintCard();
   if(!owing.length) h+='<div class="card"><div class="es"><p>Tidak ada utang ke vendor. 🎉</p></div></div>';
   owing.forEach(a=>{
     const idx=TRINKET_VENDORS.findIndex(v=>v.id===a.vendorId);
@@ -3823,8 +3824,8 @@ function tkdLoadXlsx(){
   });
 }
 function tkdDmy(ds){ const x=String(ds||'').split('-'); return x.length===3?(x[2]+'/'+x[1]+'/'+x[0]):String(ds||''); }
-function tkdDebtDetailSheet(a){
-  const keys={}; a.months.forEach(m=>{ if(m.outstanding>0) keys[m.key]=1; });
+function tkdDebtDetailSheet(a,onlyKey){
+  const keys={}; if(onlyKey) keys[onlyKey]=1; else a.months.forEach(m=>{ if(m.outstanding>0) keys[m.key]=1; });
   const items=[];
   TRINKET_SALES.forEach(s=>{
     if(!keys[tkdMonthKey(s.date)]) return;
@@ -3883,9 +3884,54 @@ function tkdExportDebt(vendorId){
     hideLoading(); toast('✓ '+fname+' diunduh');
   }).catch(e=>{ hideLoading(); toast('⚠ '+(e.message||'Gagal membuat Excel')); });
 }
-function tkdCopyRekap(vendorId){
+/* ---------- Cetak rekap: pilih vendor, lalu pilih bulan ---------- */
+let TKD_PR_V='', TKD_PR_M='';
+function tkdPrVendors(){ return TKD_AGING.filter(a=>a.months.length).slice().sort((x,y)=>String(x.name).localeCompare(String(y.name),'id',{sensitivity:'base'})); }
+function tkdPrPickV(id){
+  TKD_PR_V=id; TKD_PR_M='';
+  const a=TKD_AGING.find(x=>x.vendorId===id);
+  if(a&&a.months.length){ const o=a.months.filter(m=>m.outstanding>0); TKD_PR_M=(o.length?o[0]:a.months[a.months.length-1]).key; }
+  rTkDash();
+}
+function tkdPrPickM(k){ TKD_PR_M=k; rTkDash(); }
+function tkdPrintCard(){
+  const vs=tkdPrVendors();
+  const a=vs.find(x=>x.vendorId===TKD_PR_V);
+  const m=a?a.months.find(x=>x.key===TKD_PR_M):null;
+  const sel='style="flex:1;min-width:150px;padding:8px 10px;font-size:13px"';
+  const vopts='<option value="">Pilih vendor...</option>'+vs.map(v=>'<option value="'+tkdEsc(v.vendorId)+'"'+(v.vendorId===TKD_PR_V?' selected':'')+'>'+tkdEsc(v.name)+'</option>').join('');
+  const mopts=a?('<option value="">Pilih bulan...</option>'+a.months.slice().reverse().map(x=>'<option value="'+x.key+'"'+(x.key===TKD_PR_M?' selected':'')+'>'+tkdMonthLabel(x.key)+' — '+(x.outstanding<=0?'Lunas':(x.paid>0?'Sebagian':'Belum dibayar'))+'</option>').join('')):'<option value="">Pilih vendor dulu</option>';
+  const info=m?'<div class="msub" style="margin-top:8px">Bagian vendor <b>'+rp(m.accrued)+'</b> · sudah dibayar '+rp(m.paid)+' · sisa <b>'+rp(m.outstanding)+'</b></div>':'';
+  const dis=m?'':' disabled';
+  const btn=(fn,l)=>'<button class="btn btn-g" style="font-size:12px;padding:6px 12px"'+dis+' onclick="'+fn+"('"+(a?tkdEsc(a.vendorId):'')+"','"+(m?m.key:'')+"')\">"+l+'</button>';
+  return '<div class="card"><div class="ch"><span class="ct">Cetak Rekap per Vendor &amp; Bulan</span></div><div class="cb">'+
+    '<div style="display:flex;gap:8px;flex-wrap:wrap"><select '+sel+' onchange="tkdPrPickV(this.value)">'+vopts+'</select><select '+sel+(a?'':' disabled')+' onchange="tkdPrPickM(this.value)">'+mopts+'</select></div>'+
+    info+
+    '<div style="display:flex;gap:8px;margin-top:10px;flex-wrap:wrap">'+btn('tkdCopyRekap','📋 Salin rekap')+btn('tkdExportMonth','📊 Unduh Excel')+'</div>'+
+    '<div class="msub" style="margin-top:8px">Bulan yang sudah lunas juga bisa dicetak. Status bayar mengikuti alokasi ke bulan terlama.</div></div></div>';
+}
+function tkdMonthSummarySheet(a,m){
+  const rows=[['Vendor',a.name],['Bulan',tkdMonthLabel(m.key)],[],['Bagian Vendor',m.accrued],['Sudah Dibayar',m.paid],['Sisa Belum Dibayar',m.outstanding],[],['Status pembayaran dialokasikan ke bulan terlama lebih dulu.']];
+  const ws=XLSX.utils.aoa_to_sheet(rows); ws['!cols']=[{wch:22},{wch:26}]; return ws;
+}
+function tkdExportMonth(vendorId,key){
+  TKD_AGING=tkdVendorAging(TRINKET_SALES,TRINKET_PAYOUTS,TRINKET_VENDORS);
+  const a=TKD_AGING.find(x=>x.vendorId===vendorId), m=a&&a.months.find(x=>x.key===key);
+  if(!m){ toast('Pilih vendor dan bulan dulu'); return; }
+  showLoading('Menyiapkan Excel...');
+  tkdLoadXlsx().then(()=>{
+    const wb=XLSX.utils.book_new(), used={};
+    XLSX.utils.book_append_sheet(wb,tkdMonthSummarySheet(a,m),tkdSheetName('Ringkasan',used));
+    XLSX.utils.book_append_sheet(wb,tkdDebtDetailSheet(a,key),tkdSheetName('Rincian',used));
+    const fname='Rekap_'+a.name.replace(/[^\w\-]+/g,'_')+'_'+key+'.xlsx';
+    XLSX.writeFile(wb,fname);
+    hideLoading(); toast('✓ '+fname+' diunduh');
+  }).catch(e=>{ hideLoading(); toast('⚠ '+(e.message||'Gagal membuat Excel')); });
+}
+function tkdCopyRekap(vendorId,onlyKey){
   const a=TKD_AGING.find(x=>x.vendorId===vendorId); if(!a) return;
-  const ms=a.months.filter(m=>m.outstanding>0);
+  const ms=a.months.filter(m=>onlyKey?m.key===onlyKey:m.outstanding>0);
+  if(!ms.length){ toast('Tidak ada data bulan itu'); return; }
   let t='Rekap penjualan Trinkets — '+a.name+'\nSincerely Cats\n';
   ms.forEach(m=>{
     t+='\n'+tkdMonthLabel(m.key)+'\n';
@@ -3893,8 +3939,9 @@ function tkdCopyRekap(vendorId){
     t+='Bagian vendor: '+rp(m.accrued)+'\n';
     if(m.paid>0) t+='Sudah dibayar: '+rp(m.paid)+'\nSisa: '+rp(m.outstanding)+'\n';
   });
-  t+='\nTotal yang belum dibayar: '+rp(a.outstanding);
-  tkdCopy(t,'✓ Rekap '+a.name+' tersalin');
+  if(onlyKey){ const m=ms[0]; t+='\nStatus: '+(m.outstanding<=0?'Lunas':'Sisa belum dibayar '+rp(m.outstanding)); }
+  else t+='\nTotal yang belum dibayar: '+rp(a.outstanding);
+  tkdCopy(t,'✓ Rekap '+a.name+(onlyKey?' '+tkdMonthLabel(onlyKey):'')+' tersalin');
 }
 
 /* ---------- 3. RIWAYAT TRANSAKSI ---------- */

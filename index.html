@@ -1245,6 +1245,10 @@ function findCustomerForBooking(b){
   // Nama unik → aman dipakai; nama ganda tanpa WA cocok → jangan menebak
   return sameName.length===1?sameName[0]:null;
 }
+// Periode pemakaian add-on terbatas (mis. CCTV) per kucing: cat.ap = {addonId:{from,to}}.
+// Kosong = dipakai selama seluruh masa menginap booking (perilaku lama).
+function catAddonPeriod(cat,aid,ci,co){ const p=(cat&&cat.ap||{})[aid]; return {from:(p&&p.from)||ci, to:(p&&p.to)||co}; }
+function catAddonNights(cat,aid,ci,co){ const p=catAddonPeriod(cat,aid,ci,co); return Math.max(1,nights(p.from,p.to)); }
 function calcDurationQty(nights, durationDays){
   const d=durationDays||7;
   return Math.max(1, Math.ceil(nights/d));
@@ -1593,7 +1597,8 @@ function openBkDetail(bkId){
     <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border)">
       <div style="font-size:11px;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:.7px;margin-bottom:10px">Kucing (${b.cats.length})</div>`;
   b.cats.forEach(cat=>{
-    const addonNames=(cat.sa||[]).map(aid=>{const a=ADDONS.find(x=>x.id===aid);return a?a.name:null;}).filter(Boolean);
+    const dm=x=>String(x).slice(8,10)+'/'+String(x).slice(5,7);
+    const addonNames=(cat.sa||[]).map(aid=>{const a=ADDONS.find(x=>x.id===aid);if(!a) return null;const pp=(cat.ap||{})[aid];return a.name+(pp?' ('+dm(pp.from)+'–'+dm(pp.to)+')':'');}).filter(Boolean);
     html+=`<div style="background:var(--surface2);border-radius:8px;padding:10px 12px;margin-bottom:8px">
       <div style="font-weight:500">🐱 ${cat.name} <span style="font-size:11px;color:var(--text3);font-weight:400">${cat.breed}</span></div>
       <div style="font-size:12px;color:var(--text3);margin-top:3px">Slot ${cat.slotId}${addonNames.length?' · '+addonNames.join(', '):''}</div>
@@ -1621,10 +1626,46 @@ function openBkDetail(bkId){
 let catRowCount=0;
 let editingBkId=null;
 let MANUAL_ADDONS_DRAFT={}; // {rowId: [{name,price,qty}]} — draft add-on manual di form booking
+let ADDON_PERIOD_DRAFT={}; // {rowId: {addonId:{from,to,custom}}} — periode add-on terbatas di form booking
+function apDraft(rowId,aid){ const R=ADDON_PERIOD_DRAFT[rowId]=ADDON_PERIOD_DRAFT[rowId]||{}; return R[aid]=R[aid]||{from:'',to:'',custom:false}; }
+// periode efektif di form: kalau belum diubah manual, otomatis mengikuti tanggal booking
+function apRange(rowId,aid,ci,co){
+  const d=apDraft(rowId,aid);
+  if(!d.custom) return {from:ci,to:co};
+  let f=d.from||ci, t=d.to||co;
+  if(f<ci) f=ci; if(t>co) t=co;
+  return {from:f,to:t};
+}
+function onAddonPeriod(rowId,aid,which,val){
+  const ci=document.getElementById('b-ci').value, co=document.getElementById('b-co').value;
+  const cur=apRange(rowId,aid,ci,co), d=apDraft(rowId,aid);
+  d.from=cur.from; d.to=cur.to; d[which]=val; d.custom=true;
+  calcAllCats();
+}
+function renderAddonPeriods(){
+  const ci=document.getElementById('b-ci')?.value, co=document.getElementById('b-co')?.value;
+  document.querySelectorAll('[id^="cbrow-"]').forEach(r=>{
+    const id=r.id.replace('cbrow-','');
+    const box=document.getElementById('cbper-'+id); if(!box) return;
+    const items=limitedAddons().filter(a=>document.getElementById('cbchk-'+id+'-'+a.id)?.checked);
+    if(!items.length||!ci||!co||nights(ci,co)<=0){ box.style.display='none'; box.innerHTML=''; return; }
+    box.innerHTML=items.map(a=>{
+      const p=apRange(id,a.id,ci,co), n=nights(p.from,p.to), bad=n<=0;
+      const inp='style="padding:4px 6px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--surface)"';
+      return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;margin-bottom:4px"><b>${a.name} dipakai:</b>
+        <input type="date" ${inp} value="${p.from}" min="${ci}" max="${co}" onchange="onAddonPeriod('${id}','${a.id}','from',this.value)">
+        <span>s/d</span>
+        <input type="date" ${inp} value="${p.to}" min="${ci}" max="${co}" onchange="onAddonPeriod('${id}','${a.id}','to',this.value)">
+        <span style="color:${bad?'#c0392b':'var(--text3)'};font-weight:${bad?'700':'400'}">${bad?'⚠ tanggal selesai harus setelah mulai':n+' malam'}</span></div>`;
+    }).join('');
+    box.style.display='block';
+  });
+}
 
 function openBooking(){
   editingBkId=null;
   MANUAL_ADDONS_DRAFT={};
+  ADDON_PERIOD_DRAFT={};
   catRowCount=0;
   // Reset title & save button
   document.querySelector('#bk-ov .mt').textContent='Booking Baru';
@@ -1659,6 +1700,7 @@ function editBooking(bkId){
   editingBkId = bkId;
   catRowCount = 0;
   MANUAL_ADDONS_DRAFT = {};
+  ADDON_PERIOD_DRAFT = {};
 
   // Set form title
   document.querySelector('#bk-ov .mt').textContent = 'Edit Booking — '+b.id;
@@ -1696,6 +1738,8 @@ function editBooking(bkId){
         if(chk){ chk.checked=true; }
         if(aci){ aci.classList.add('sel'); }
         if(qtyEl){ qtyEl.disabled=false; qtyEl.value=(cat.aq||{})[aid]||1; }
+        const pp=(cat.ap||{})[aid];
+        if(pp){ const d=apDraft(rowId,aid); d.from=pp.from; d.to=pp.to; d.custom=true; }
       });
       calcAllCats();
     }, 50);
@@ -1755,6 +1799,7 @@ function addCatBookingRow(prefillName='', prefillBreed='', prefillSlotId=null){
           return `<div class="aci" id="cbaci-${id}-${a.id}" onclick="cbRowClick(event,'${id}','${a.id}')"><input type="checkbox" id="cbchk-${id}-${a.id}"><div class="cb-check"><svg viewBox="0 0 24 24" fill="none"><path d="M20 6L9 17l-5-5" stroke-linecap="round" stroke-linejoin="round"/></svg></div><div class="acin">${a.name}</div><div class="acip">${priceLabel}</div>${qtyEl}</div>`;
         }).join('')}</div>
         <div class="cbav" id="cbav-${id}" style="font-size:11px;margin-top:6px;display:none"></div>
+        <div id="cbper-${id}" style="margin-top:6px;display:none"></div>
         <div style="font-size:11px;color:var(--text3);margin-top:6px">Estimasi bisa disesuaikan lagi saat checkout sesuai pemakaian aktual. Add-on "otomatis" dihitung dari lama menginap.</div>
       </div>
       <div class="fgr full">
@@ -1818,12 +1863,14 @@ function syncCbSel(rowId, aid){
   const qtyEl=document.getElementById('cbqty-'+rowId+'-'+aid);
   if(chk && el) el.classList.toggle('sel', chk.checked);
   if(qtyEl) qtyEl.disabled=!chk.checked;
+  if(!chk.checked && ADDON_PERIOD_DRAFT[rowId]) delete ADDON_PERIOD_DRAFT[rowId][aid];
   calcAllCats();
 }
 
 function calcAllCats(){
   const ci=document.getElementById('b-ci').value;
   const co=document.getElementById('b-co').value;
+  try{ renderAddonPeriods(); }catch(e){}
   try{ refreshAddonAvailNotes(); }catch(e){}
   if(!ci||!co){document.getElementById('pbox').style.display='none';return;}
   const n=nights(ci,co);
@@ -1865,9 +1912,11 @@ function calcAllCats(){
       if(chk?.checked){
         let qty;
         if(a.priceType==='per_duration'){
-          qty=calcDurationQty(n, a.durationDays);
+          const pr=apRange(id,a.id,ci,co);
+          const an=a.stockLimit>0?Math.max(1,nights(pr.from,pr.to)):n;
+          qty=calcDurationQty(an, a.durationDays);
           const autoEl=document.getElementById('cbqtyauto-'+id+'-'+a.id);
-          if(autoEl) autoEl.textContent=qty+'× ('+n+'/'+  (a.durationDays||7)+'hr)';
+          if(autoEl) autoEl.textContent=qty+'× ('+an+'/'+  (a.durationDays||7)+'hr)';
         } else {
           qty=parseInt(document.getElementById('cbqty-'+id+'-'+a.id)?.value)||1;
         }
@@ -1937,7 +1986,7 @@ function saveBk(){
   const bkNights=nights(ci,co);
   const rows=document.querySelectorAll('[id^="cbrow-"]');
   const cats=[];
-  let valid=true;
+  let valid=true, periodErr='';
   rows.forEach(r=>{
     const id=r.id.replace('cbrow-','');
     const name=document.getElementById('cbname-'+id)?.value?.trim();
@@ -1945,18 +1994,26 @@ function saveBk(){
     const slotId=parseInt(document.getElementById('cbslot-'+id)?.value);
     if(!name||!slotId){valid=false;return;}
     const sa=ADDONS.filter(a=>document.getElementById('cbchk-'+id+'-'+a.id)?.checked).map(a=>a.id);
-    const aq={};
+    const aq={}, ap={};
     sa.forEach(aid=>{
       const a=ADDONS.find(x=>x.id===aid);
+      let an=bkNights;
+      if(a && a.stockLimit>0){
+        const pr=apRange(id,aid,ci,co);
+        if(nights(pr.from,pr.to)<=0){ periodErr=a.name+' untuk '+name; return; }
+        an=nights(pr.from,pr.to);
+        if(pr.from!==ci||pr.to!==co) ap[aid]={from:pr.from,to:pr.to};
+      }
       if(a && a.priceType==='per_duration'){
-        aq[aid]=calcDurationQty(bkNights, a.durationDays);
+        aq[aid]=calcDurationQty(an, a.durationDays);
       } else {
         aq[aid]=parseInt(document.getElementById('cbqty-'+id+'-'+aid)?.value)||1;
       }
     });
     const ma=(MANUAL_ADDONS_DRAFT[id]||[]).map(m=>({name:m.name,price:m.price,qty:m.qty}));
-    cats.push({name,breed,slotId,sa,aq,ma});
+    cats.push({name,breed,slotId,sa,aq,ma,ap});
   });
+  if(periodErr){toast('⚠ Periode '+periodErr+' tidak valid: tanggal selesai harus setelah tanggal mulai');return;}
   if(!valid||!cats.length){toast('⚠ Isi nama kucing & slot untuk setiap kucing');return;}
   const usedSlots=cats.map(c=>c.slotId);
   if(new Set(usedSlots).size!==usedSlots.length){toast('⚠ Slot tidak boleh sama');return;}
@@ -1996,7 +2053,7 @@ function saveBk(){
       action:'updateBooking',
       booking_id:editingBkId,
       owner, wa, ci, co, eh, lh, notes,
-      cats: cats.map(cat=>({name:cat.name,breed:cat.breed,slotId:cat.slotId,sa:cat.sa,aq:cat.aq||{},ma:cat.ma||[]}))
+      cats: cats.map(cat=>({name:cat.name,breed:cat.breed,slotId:cat.slotId,sa:cat.sa,aq:cat.aq||{},ma:cat.ma||[],ap:cat.ap||{}}))
     }).then(res=>{
       hideLoading();
       if(res.success){
@@ -2019,7 +2076,7 @@ function saveBk(){
     apiPost({
       action:'saveBooking',
       owner, wa, ci, co, eh, lh, notes,
-      cats: cats.map(cat=>({name:cat.name,breed:cat.breed,slotId:cat.slotId,sa:cat.sa,aq:cat.aq||{},ma:cat.ma||[]}))
+      cats: cats.map(cat=>({name:cat.name,breed:cat.breed,slotId:cat.slotId,sa:cat.sa,aq:cat.aq||{},ma:cat.ma||[],ap:cat.ap||{}}))
     }).then(res=>{
       hideLoading();
       if(res.success){
@@ -2739,9 +2796,10 @@ function openPL(bkId){
       const a=ADDONS.find(x=>x.id===aid);if(!a)return;
       if(a.priceType==='per_duration'){
         // Otomatis dihitung ulang dari durasi menginap SAAT INI (bukan disimpan manual)
-        const autoQty=calcDurationQty(n, a.durationDays);
+        const an=a.stockLimit>0?catAddonNights(cat,aid,b.ci,b.co):n;
+        const autoQty=calcDurationQty(an, a.durationDays);
         cat.aq=cat.aq||{}; cat.aq[aid]=autoQty; // update supaya konsisten dgn yg tersimpan
-        addonRows+=`<div class="cqitem"><div class="cqname"><div class="cqn">${a.name} <span class="badge bg" style="font-size:10px">otomatis</span></div><div class="cqp">${rp(a.price)} × ${autoQty} (${n} malam ÷ ${a.durationDays||7} hari, dibulatkan ke atas)</div></div><div class="cqsub">${rp(a.price*autoQty)}</div></div>`;
+        addonRows+=`<div class="cqitem"><div class="cqname"><div class="cqn">${a.name} <span class="badge bg" style="font-size:10px">otomatis</span></div><div class="cqp">${rp(a.price)} × ${autoQty} (${an} malam ÷ ${a.durationDays||7} hari, dibulatkan ke atas)</div></div><div class="cqsub">${rp(a.price*autoQty)}</div></div>`;
       } else {
         const q=(cat.aq||{})[aid]||0;
         addonRows+=`<div class="cqitem"><div class="cqname"><div class="cqn">${a.name}</div><div class="cqp">${rp(a.price)} × pemberian</div></div><div class="cqbox"><button onclick="adjCatQty('${bkId}','${cat.name}','${aid}',-1)">−</button><input type="number" min="0" value="${q}" id="qty-${cat.name}-${aid}" onchange="setCatQty('${bkId}','${cat.name}','${aid}',this.value)"><button onclick="adjCatQty('${bkId}','${cat.name}','${aid}',1)">+</button></div><div class="cqsub" id="qs-${cat.name}-${aid}">${rp(a.price*q)}</div></div>`;
@@ -3088,7 +3146,7 @@ function openDay(ds,d){
     BOOKINGS.forEach(b=>{
       if(b.status==='completed'||b.status==='cancelled'||!b.ci||!b.co) return;
       if(!(ds>=b.ci&&ds<b.co)) return;
-      const cn=(b.cats||[]).filter(c=>(c.sa||[]).includes(a.id)).map(c=>c.name);
+      const cn=(b.cats||[]).filter(c=>(c.sa||[]).includes(a.id)).filter(c=>{const p=catAddonPeriod(c,a.id,b.ci,b.co);return ds>=p.from&&ds<p.to;}).map(c=>c.name);
       if(cn.length) users.push(b.owner+' ('+cn.join(', ')+')');
     });
     const used=addonUsedOnNight(a.id,ds,null);
@@ -5424,38 +5482,47 @@ function nightsList(ci,co){
   for(let i=0;i<n;i++){ const d=new Date(ci); d.setDate(d.getDate()+i); out.push(todayStr(d)); }
   return out;
 }
-// unit add-on yang terpakai pada malam tertentu oleh booking yang sudah tersimpan
+// unit add-on yang terpakai pada malam tertentu oleh booking yang sudah tersimpan.
+// Tiap kucing punya periode sendiri (cat.ap); tanpa periode = seluruh masa menginap.
 function addonUsedOnNight(aid, ds, excludeBkId){
   let used=0;
   BOOKINGS.forEach(b=>{
     if(b.status==='completed'||b.status==='cancelled') return;
     if(excludeBkId && b.id===excludeBkId) return;
     if(!b.ci||!b.co) return;
-    if(!(ds>=b.ci && ds<b.co)) return;
-    (b.cats||[]).forEach(c=>{ if((c.sa||[]).includes(aid)) used++; });
+    (b.cats||[]).forEach(c=>{
+      if(!(c.sa||[]).includes(aid)) return;
+      const p=catAddonPeriod(c,aid,b.ci,b.co);
+      if(ds>=p.from && ds<p.to) used++;
+    });
   });
   return used;
 }
-// ringkasan per malam untuk rentang tanggal
-function addonAvailability(aid, ci, co, excludeBkId, extraUnits){
+// ringkasan per malam untuk rentang tanggal. draftRanges = periode kucing yang sedang diisi [{from,to}]
+function addonAvailability(aid, ci, co, excludeBkId, draftRanges){
   const a=ADDONS.find(x=>x.id===aid); if(!a) return null;
   const stock=a.stockLimit||0;
+  const dr=draftRanges||[];
   const days=nightsList(ci,co).map(ds=>{
     const used=addonUsedOnNight(aid,ds,excludeBkId);
-    return {date:ds,used,free:stock-used-(extraUnits||0)};
+    const draft=dr.filter(r=>ds>=r.from&&ds<r.to).length;
+    return {date:ds,used,draft,base:stock-used,free:stock-used-draft};
   });
   const minFree=days.length?Math.min(...days.map(d=>d.free)):stock;
-  return {addon:a,stock,days,minFree};
+  const minBase=days.length?Math.min(...days.map(d=>d.base)):stock;
+  return {addon:a,stock,days,minFree,minBase};
 }
 // untuk draft booking yang sedang diisi: cari malam pertama yang kelebihan
 function findAddonOverbook(ci, co, excludeBkId, cats){
   for(const a of limitedAddons()){
-    const draft=cats.filter(c=>(c.sa||[]).includes(a.id)).length;
-    if(!draft) continue;
-    const av=addonAvailability(a.id,ci,co,excludeBkId,draft);
+    const ranges=cats.filter(c=>(c.sa||[]).includes(a.id)).map(c=>catAddonPeriod(c,a.id,ci,co));
+    if(!ranges.length) continue;
+    const from=ranges.reduce((m,r)=>r.from<m?r.from:m,ranges[0].from);
+    const to=ranges.reduce((m,r)=>r.to>m?r.to:m,ranges[0].to);
+    const av=addonAvailability(a.id,from,to,excludeBkId,ranges);
     if(av && av.minFree<0){
       const worst=av.days.find(d=>d.free<0);
-      return {name:a.name,date:worst.date,need:draft,free:Math.max(0,a.stockLimit-worst.used),stock:a.stockLimit};
+      return {name:a.name,date:worst.date,need:worst.draft,free:Math.max(0,a.stockLimit-worst.used),stock:a.stockLimit};
     }
   }
   return null;
@@ -5464,18 +5531,22 @@ function refreshAddonAvailNotes(){
   const ci=document.getElementById('b-ci')?.value, co=document.getElementById('b-co')?.value;
   const lim=limitedAddons();
   const rows=[...document.querySelectorAll('[id^="cbrow-"]')];
+  // semua periode yang sedang dipilih di form (semua kucing)
+  const draftOf=aid=>rows.filter(rr=>document.getElementById('cbchk-'+rr.id.replace('cbrow-','')+'-'+aid)?.checked)
+    .map(rr=>apRange(rr.id.replace('cbrow-',''),aid,ci,co));
   rows.forEach(r=>{
     const id=r.id.replace('cbrow-','');
     const el=document.getElementById('cbav-'+id);
     if(!el) return;
     if(!lim.length||!ci||!co||nights(ci,co)<=0){ el.style.display='none'; el.innerHTML=''; return; }
     const parts=lim.map(a=>{
-      const draft=rows.filter(rr=>document.getElementById('cbchk-'+rr.id.replace('cbrow-','')+'-'+a.id)?.checked).length;
-      const av=addonAvailability(a.id,ci,co,(typeof editingBkId!=='undefined'?editingBkId:null),draft);
+      const mine=document.getElementById('cbchk-'+id+'-'+a.id)?.checked;
+      const rg=mine?apRange(id,a.id,ci,co):{from:ci,to:co};
+      if(nights(rg.from,rg.to)<=0) return '';
+      const av=addonAvailability(a.id,rg.from,rg.to,(typeof editingBkId!=='undefined'?editingBkId:null),draftOf(a.id));
       if(!av) return '';
-      const baseFree=av.minFree+draft; // sisa unit sebelum draft ini
-      if(av.minFree<0) return `<span style="color:#c0392b;font-weight:600">🎥 ${a.name}: kurang ${-av.minFree} unit — hanya ${Math.max(0,baseFree)} dari ${av.stock} unit tersedia di tanggal ini</span>`;
-      return `<span style="color:var(--text3)">🎥 ${a.name}: ${baseFree} dari ${av.stock} unit tersedia di tanggal ini${draft?` (dipilih ${draft})`:''}</span>`;
+      if(av.minFree<0) return `<span style="color:#c0392b;font-weight:600">🎥 ${a.name}: kurang ${-av.minFree} unit — hanya ${Math.max(0,av.minBase)} dari ${av.stock} unit tersedia di periode ini</span>`;
+      return `<span style="color:var(--text3)">🎥 ${a.name}: ${av.minBase} dari ${av.stock} unit tersedia ${mine?'di periode ini':'di tanggal ini'}</span>`;
     });
     el.innerHTML=parts.join('<br>');
     el.style.display='block';
@@ -5497,7 +5568,7 @@ function rAvail(){
   const ci=document.getElementById('av-ci').value, co=document.getElementById('av-co').value;
   const box=document.getElementById('av-result');
   if(!aid||!ci||!co||nights(ci,co)<=0){ box.innerHTML='<div class="es"><p>Pilih tanggal check-in dan check-out</p></div>'; return; }
-  const av=addonAvailability(aid,ci,co,null,0);
+  const av=addonAvailability(aid,ci,co,null,[]);
   const a=av.addon;
   const ok=av.minFree>0;
   const head=ok
@@ -5513,7 +5584,7 @@ function rAvail(){
     </div>`;
   }).join('');
   box.innerHTML=head+`<div style="margin-top:10px">${rowsHtml}</div>
-    <div style="font-size:11px;color:var(--text3);margin-top:8px">Hitungan: 1 unit dipakai 1 kucing selama menginap. Booking selesai &amp; dibatalkan tidak dihitung.</div>`;
+    <div style="font-size:11px;color:var(--text3);margin-top:8px">Hitungan: 1 unit dipakai 1 kucing selama periode pakainya (default: seluruh masa menginap). Booking selesai &amp; dibatalkan tidak dihitung.</div>`;
 }
 
 function filterB(f,btn){

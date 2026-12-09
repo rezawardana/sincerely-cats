@@ -1245,10 +1245,14 @@ function findCustomerForBooking(b){
   // Nama unik → aman dipakai; nama ganda tanpa WA cocok → jangan menebak
   return sameName.length===1?sameName[0]:null;
 }
-// Periode pemakaian add-on terbatas (mis. CCTV) per kucing: cat.ap = {addonId:{from,to}}.
-// Kosong = dipakai selama seluruh masa menginap booking (perilaku lama).
-function catAddonPeriod(cat,aid,ci,co){ const p=(cat&&cat.ap||{})[aid]; return {from:(p&&p.from)||ci, to:(p&&p.to)||co}; }
-function catAddonNights(cat,aid,ci,co){ const p=catAddonPeriod(cat,aid,ci,co); return Math.max(1,nights(p.from,p.to)); }
+// Periode pemakaian add-on terbatas (mis. CCTV) per kucing: cat.ap = {addonId:[{from,to},...]}
+// (format lama {from,to} tunggal tetap terbaca). Kosong = seluruh masa menginap.
+function catAddonRanges(cat,aid,ci,co){ const p=(cat&&cat.ap||{})[aid]; if(!p) return [{from:ci,to:co}]; return Array.isArray(p)?p:[p]; }
+function catAddonNights(cat,aid,ci,co){ return Math.max(1,catAddonRanges(cat,aid,ci,co).reduce((t,r)=>t+nights(r.from,r.to),0)); }
+function nextDayStr(ds){ const d=new Date(ds+'T00:00:00Z'); d.setUTCDate(d.getUTCDate()+1); return d.toISOString().slice(0,10); }
+function nightsToRanges(sel){ const out=[]; sel.forEach(ds=>{ const l=out[out.length-1]; if(l&&l.to===ds) l.to=nextDayStr(ds); else out.push({from:ds,to:nextDayStr(ds)}); }); return out; }
+function dmStr(x){ return String(x).slice(8,10)+'/'+String(x).slice(5,7); }
+function fmtNightGroups(sel){ const g=[]; sel.forEach(ds=>{ const l=g[g.length-1]; if(l&&nextDayStr(l.last)===ds) l.last=ds; else g.push({first:ds,last:ds}); }); return g.map(x=>x.first===x.last?dmStr(x.first):dmStr(x.first)+'–'+dmStr(x.last)).join(', '); }
 function calcDurationQty(nights, durationDays){
   const d=durationDays||7;
   return Math.max(1, Math.ceil(nights/d));
@@ -1597,8 +1601,7 @@ function openBkDetail(bkId){
     <div style="margin-top:14px;padding-top:14px;border-top:1px solid var(--border)">
       <div style="font-size:11px;font-weight:700;color:var(--text3);text-transform:uppercase;letter-spacing:.7px;margin-bottom:10px">Kucing (${b.cats.length})</div>`;
   b.cats.forEach(cat=>{
-    const dm=x=>String(x).slice(8,10)+'/'+String(x).slice(5,7);
-    const addonNames=(cat.sa||[]).map(aid=>{const a=ADDONS.find(x=>x.id===aid);if(!a) return null;const pp=(cat.ap||{})[aid];return a.name+(pp?' ('+dm(pp.from)+'–'+dm(pp.to)+')':'');}).filter(Boolean);
+    const addonNames=(cat.sa||[]).map(aid=>{const a=ADDONS.find(x=>x.id===aid);if(!a) return null;const pp=(cat.ap||{})[aid];if(!pp) return a.name;const sel=[];(Array.isArray(pp)?pp:[pp]).forEach(rg=>nightsList(rg.from,rg.to).forEach(d=>sel.push(d)));sel.sort();return a.name+' ('+fmtNightGroups(sel)+')';}).filter(Boolean);
     html+=`<div style="background:var(--surface2);border-radius:8px;padding:10px 12px;margin-bottom:8px">
       <div style="font-weight:500">🐱 ${cat.name} <span style="font-size:11px;color:var(--text3);font-weight:400">${cat.breed}</span></div>
       <div style="font-size:12px;color:var(--text3);margin-top:3px">Slot ${cat.slotId}${addonNames.length?' · '+addonNames.join(', '):''}</div>
@@ -1626,37 +1629,82 @@ function openBkDetail(bkId){
 let catRowCount=0;
 let editingBkId=null;
 let MANUAL_ADDONS_DRAFT={}; // {rowId: [{name,price,qty}]} — draft add-on manual di form booking
-let ADDON_PERIOD_DRAFT={}; // {rowId: {addonId:{from,to,custom}}} — periode add-on terbatas di form booking
-function apDraft(rowId,aid){ const R=ADDON_PERIOD_DRAFT[rowId]=ADDON_PERIOD_DRAFT[rowId]||{}; return R[aid]=R[aid]||{from:'',to:'',custom:false}; }
-// periode efektif di form: kalau belum diubah manual, otomatis mengikuti tanggal booking
-function apRange(rowId,aid,ci,co){
-  const d=apDraft(rowId,aid);
-  if(!d.custom) return {from:ci,to:co};
-  let f=d.from||ci, t=d.to||co;
-  if(f<ci) f=ci; if(t>co) t=co;
-  return {from:f,to:t};
+let ADDON_PERIOD_DRAFT={}; // {rowId: {addonId:{nights:{'yyyy-mm-dd':true}, custom:bool}}} — malam add-on terbatas yang dipilih
+let ADDON_RESOLVED={};     // hasil resolveAddonNights terakhir
+function apDraft(rowId,aid){ const R=ADDON_PERIOD_DRAFT[rowId]=ADDON_PERIOD_DRAFT[rowId]||{}; return R[aid]=R[aid]||{nights:{},custom:false}; }
+// Tentukan malam yang dipakai tiap kucing & malam mana yang masih bisa dipilih.
+// Kucing yang belum diubah manual otomatis memakai semua malam yang masih ada unitnya.
+function resolveAddonNights(ci,co){
+  const out={};
+  const rows=[...document.querySelectorAll('[id^="cbrow-"]')].map(r=>r.id.replace('cbrow-',''));
+  const nl=nightsList(ci,co);
+  limitedAddons().forEach(a=>{
+    const base={}; nl.forEach(ds=>{ base[ds]=a.stockLimit-addonUsedOnNight(a.id,ds,(typeof editingBkId!=='undefined'?editingBkId:null)); });
+    const taken={};
+    const chk=rows.filter(id=>document.getElementById('cbchk-'+id+'-'+a.id)?.checked);
+    chk.forEach(id=>{ // 1) pilihan manual dipertahankan
+      const d=apDraft(id,a.id); if(!d.custom) return;
+      const sel={}; nl.forEach(ds=>{ if(d.nights[ds]){ sel[ds]=true; taken[ds]=(taken[ds]||0)+1; } });
+      (out[id]=out[id]||{})[a.id]={sel};
+    });
+    chk.forEach(id=>{ // 2) otomatis: ambil semua malam yang masih tersedia
+      const d=apDraft(id,a.id); if(d.custom) return;
+      const sel={}; nl.forEach(ds=>{ if(base[ds]-(taken[ds]||0)>0){ sel[ds]=true; taken[ds]=(taken[ds]||0)+1; } });
+      (out[id]=out[id]||{})[a.id]={sel};
+    });
+    chk.forEach(id=>{ // 3) malam mana yang bisa diklik oleh kucing ini
+      const o=out[id][a.id]; o.avail={};
+      nl.forEach(ds=>{ const others=(taken[ds]||0)-(o.sel[ds]?1:0); o.avail[ds]=base[ds]-others>0; });
+    });
+  });
+  return out;
 }
-function onAddonPeriod(rowId,aid,which,val){
+function toggleAddonNight(rowId,aid,ds){
   const ci=document.getElementById('b-ci').value, co=document.getElementById('b-co').value;
-  const cur=apRange(rowId,aid,ci,co), d=apDraft(rowId,aid);
-  d.from=cur.from; d.to=cur.to; d[which]=val; d.custom=true;
+  const R=resolveAddonNights(ci,co), o=(R[rowId]||{})[aid];
+  if(!o || (!o.avail[ds] && !o.sel[ds])) return;
+  const d=apDraft(rowId,aid);
+  if(!d.custom){ d.nights=Object.assign({},o.sel); d.custom=true; }
+  if(d.nights[ds]) delete d.nights[ds]; else d.nights[ds]=true;
   calcAllCats();
 }
+function resetAddonNights(rowId,aid){ const d=apDraft(rowId,aid); d.custom=false; d.nights={}; calcAllCats(); }
 function renderAddonPeriods(){
   const ci=document.getElementById('b-ci')?.value, co=document.getElementById('b-co')?.value;
+  const ok=!!(ci&&co&&nights(ci,co)>0);
+  ADDON_RESOLVED=ok?resolveAddonNights(ci,co):{};
+  const nl=ok?nightsList(ci,co):[];
+  const MON=['Jan','Feb','Mar','Apr','Mei','Jun','Jul','Agu','Sep','Okt','Nov','Des'];
+  const DOW=['Min','Sen','Sel','Rab','Kam','Jum','Sab'];
+  const chipBase='display:inline-flex;flex-direction:column;align-items:center;justify-content:center;min-width:36px;padding:4px 6px;border-radius:8px;font-size:12px;line-height:1.15;border:1px solid;font-family:inherit;';
+  const stSel=chipBase+'background:#1d6a4a;color:#fff;border-color:#1d6a4a;cursor:pointer;';
+  const stAv=chipBase+'background:#e8f5ee;color:#1d6a4a;border-color:#b9dcc9;cursor:pointer;';
+  const stFull=chipBase+'background:#ececec;color:#9a9a9a;border-color:#dcdcdc;cursor:not-allowed;';
   document.querySelectorAll('[id^="cbrow-"]').forEach(r=>{
     const id=r.id.replace('cbrow-','');
     const box=document.getElementById('cbper-'+id); if(!box) return;
-    const items=limitedAddons().filter(a=>document.getElementById('cbchk-'+id+'-'+a.id)?.checked);
-    if(!items.length||!ci||!co||nights(ci,co)<=0){ box.style.display='none'; box.innerHTML=''; return; }
+    const items=ok?limitedAddons().filter(a=>document.getElementById('cbchk-'+id+'-'+a.id)?.checked):[];
+    if(!items.length){ box.style.display='none'; box.innerHTML=''; return; }
     box.innerHTML=items.map(a=>{
-      const p=apRange(id,a.id,ci,co), n=nights(p.from,p.to), bad=n<=0;
-      const inp='style="padding:4px 6px;font-size:12px;border:1px solid var(--border);border-radius:6px;background:var(--surface)"';
-      return `<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:12px;margin-bottom:4px"><b>${a.name} dipakai:</b>
-        <input type="date" ${inp} value="${p.from}" min="${ci}" max="${co}" onchange="onAddonPeriod('${id}','${a.id}','from',this.value)">
-        <span>s/d</span>
-        <input type="date" ${inp} value="${p.to}" min="${ci}" max="${co}" onchange="onAddonPeriod('${id}','${a.id}','to',this.value)">
-        <span style="color:${bad?'#c0392b':'var(--text3)'};font-weight:${bad?'700':'400'}">${bad?'⚠ tanggal selesai harus setelah mulai':n+' malam'}</span></div>`;
+      const o=((ADDON_RESOLVED[id]||{})[a.id])||{sel:{},avail:{}};
+      const selN=nl.filter(ds=>o.sel[ds]);
+      let chips='', lastM='';
+      nl.forEach(ds=>{
+        const m=ds.slice(5,7);
+        if(m!==lastM){ chips+='<span style="font-size:11px;font-weight:700;color:var(--text3);margin:0 2px">'+MON[Number(m)-1]+'</span>'; lastM=m; }
+        const sel=!!o.sel[ds], av=!!o.avail[ds];
+        const st=sel?stSel:(av?stAv:stFull);
+        const tip=sel?'Dipakai — klik untuk batal':(av?'Tersedia — klik untuk pakai':'Penuh (unit sudah terpakai)');
+        chips+='<button type="button" '+((av||sel)?'':'disabled ')+'title="'+tip+'" onclick="toggleAddonNight(\''+id+'\',\''+a.id+'\',\''+ds+'\')" style="'+st+'"><b>'+Number(ds.slice(8,10))+'</b><small style="font-size:9px">'+DOW[new Date(ds).getUTCDay()]+'</small></button>';
+      });
+      const q=(selN.length&&a.priceType==='per_duration')?' → '+calcDurationQty(selN.length,a.durationDays)+'× harga '+(a.durationDays||7)+' hari':'';
+      const sum=selN.length?('<b>'+selN.length+' malam</b> ('+fmtNightGroups(selN)+')'+q):'<span style="color:#c0392b;font-weight:700">⚠ Pilih minimal 1 malam</span>';
+      const fullN=nl.filter(ds=>!o.avail[ds]&&!o.sel[ds]);
+      const fullTxt=fullN.length?' · <span style="color:#9a9a9a">penuh: '+fmtNightGroups(fullN)+'</span>':'';
+      return '<div style="margin-bottom:8px"><div style="font-size:12px;font-weight:700;margin-bottom:4px">'+a.name+' dipakai pada malam:</div>'+
+        '<div style="display:flex;flex-wrap:wrap;gap:4px;align-items:center">'+chips+'</div>'+
+        '<div style="font-size:11px;margin-top:4px">'+sum+fullTxt+'</div>'+
+        '<button type="button" class="btn btn-g" style="font-size:11px;padding:3px 8px;margin-top:4px" onclick="resetAddonNights(\''+id+'\',\''+a.id+'\')">Pilih semua yang tersedia</button></div>';
     }).join('');
     box.style.display='block';
   });
@@ -1739,7 +1787,7 @@ function editBooking(bkId){
         if(aci){ aci.classList.add('sel'); }
         if(qtyEl){ qtyEl.disabled=false; qtyEl.value=(cat.aq||{})[aid]||1; }
         const pp=(cat.ap||{})[aid];
-        if(pp){ const d=apDraft(rowId,aid); d.from=pp.from; d.to=pp.to; d.custom=true; }
+        if(pp){ const d=apDraft(rowId,aid); d.nights={}; (Array.isArray(pp)?pp:[pp]).forEach(rg=>nightsList(rg.from,rg.to).forEach(ds=>{ d.nights[ds]=true; })); d.custom=true; }
       });
       calcAllCats();
     }, 50);
@@ -1912,8 +1960,8 @@ function calcAllCats(){
       if(chk?.checked){
         let qty;
         if(a.priceType==='per_duration'){
-          const pr=apRange(id,a.id,ci,co);
-          const an=a.stockLimit>0?Math.max(1,nights(pr.from,pr.to)):n;
+          const ro=((ADDON_RESOLVED[id]||{})[a.id]);
+          const an=a.stockLimit>0?Math.max(1,ro?Object.keys(ro.sel).length:n):n;
           qty=calcDurationQty(an, a.durationDays);
           const autoEl=document.getElementById('cbqtyauto-'+id+'-'+a.id);
           if(autoEl) autoEl.textContent=qty+'× ('+an+'/'+  (a.durationDays||7)+'hr)';
@@ -1987,6 +2035,7 @@ function saveBk(){
   const rows=document.querySelectorAll('[id^="cbrow-"]');
   const cats=[];
   let valid=true, periodErr='';
+  const RES=resolveAddonNights(ci,co);
   rows.forEach(r=>{
     const id=r.id.replace('cbrow-','');
     const name=document.getElementById('cbname-'+id)?.value?.trim();
@@ -1999,10 +2048,10 @@ function saveBk(){
       const a=ADDONS.find(x=>x.id===aid);
       let an=bkNights;
       if(a && a.stockLimit>0){
-        const pr=apRange(id,aid,ci,co);
-        if(nights(pr.from,pr.to)<=0){ periodErr=a.name+' untuk '+name; return; }
-        an=nights(pr.from,pr.to);
-        if(pr.from!==ci||pr.to!==co) ap[aid]={from:pr.from,to:pr.to};
+        const sel=Object.keys((((RES[id]||{})[aid]||{}).sel)||{}).sort();
+        if(!sel.length){ periodErr=a.name+' untuk '+name; return; }
+        an=sel.length;
+        if(sel.length!==bkNights) ap[aid]=nightsToRanges(sel);
       }
       if(a && a.priceType==='per_duration'){
         aq[aid]=calcDurationQty(an, a.durationDays);
@@ -2013,7 +2062,7 @@ function saveBk(){
     const ma=(MANUAL_ADDONS_DRAFT[id]||[]).map(m=>({name:m.name,price:m.price,qty:m.qty}));
     cats.push({name,breed,slotId,sa,aq,ma,ap});
   });
-  if(periodErr){toast('⚠ Periode '+periodErr+' tidak valid: tanggal selesai harus setelah tanggal mulai');return;}
+  if(periodErr){toast('⚠ Pilih minimal 1 malam untuk '+periodErr);return;}
   if(!valid||!cats.length){toast('⚠ Isi nama kucing & slot untuk setiap kucing');return;}
   const usedSlots=cats.map(c=>c.slotId);
   if(new Set(usedSlots).size!==usedSlots.length){toast('⚠ Slot tidak boleh sama');return;}
@@ -3146,7 +3195,7 @@ function openDay(ds,d){
     BOOKINGS.forEach(b=>{
       if(b.status==='completed'||b.status==='cancelled'||!b.ci||!b.co) return;
       if(!(ds>=b.ci&&ds<b.co)) return;
-      const cn=(b.cats||[]).filter(c=>(c.sa||[]).includes(a.id)).filter(c=>{const p=catAddonPeriod(c,a.id,b.ci,b.co);return ds>=p.from&&ds<p.to;}).map(c=>c.name);
+      const cn=(b.cats||[]).filter(c=>(c.sa||[]).includes(a.id)).filter(c=>catAddonRanges(c,a.id,b.ci,b.co).some(p=>ds>=p.from&&ds<p.to)).map(c=>c.name);
       if(cn.length) users.push(b.owner+' ('+cn.join(', ')+')');
     });
     const used=addonUsedOnNight(a.id,ds,null);
@@ -5492,8 +5541,7 @@ function addonUsedOnNight(aid, ds, excludeBkId){
     if(!b.ci||!b.co) return;
     (b.cats||[]).forEach(c=>{
       if(!(c.sa||[]).includes(aid)) return;
-      const p=catAddonPeriod(c,aid,b.ci,b.co);
-      if(ds>=p.from && ds<p.to) used++;
+      if(catAddonRanges(c,aid,b.ci,b.co).some(p=>ds>=p.from && ds<p.to)) used++;
     });
   });
   return used;
@@ -5515,7 +5563,7 @@ function addonAvailability(aid, ci, co, excludeBkId, draftRanges){
 // untuk draft booking yang sedang diisi: cari malam pertama yang kelebihan
 function findAddonOverbook(ci, co, excludeBkId, cats){
   for(const a of limitedAddons()){
-    const ranges=cats.filter(c=>(c.sa||[]).includes(a.id)).map(c=>catAddonPeriod(c,a.id,ci,co));
+    const ranges=[]; cats.forEach(c=>{ if((c.sa||[]).includes(a.id)) catAddonRanges(c,a.id,ci,co).forEach(r=>ranges.push(r)); });
     if(!ranges.length) continue;
     const from=ranges.reduce((m,r)=>r.from<m?r.from:m,ranges[0].from);
     const to=ranges.reduce((m,r)=>r.to>m?r.to:m,ranges[0].to);
@@ -5531,25 +5579,24 @@ function refreshAddonAvailNotes(){
   const ci=document.getElementById('b-ci')?.value, co=document.getElementById('b-co')?.value;
   const lim=limitedAddons();
   const rows=[...document.querySelectorAll('[id^="cbrow-"]')];
-  // semua periode yang sedang dipilih di form (semua kucing)
-  const draftOf=aid=>rows.filter(rr=>document.getElementById('cbchk-'+rr.id.replace('cbrow-','')+'-'+aid)?.checked)
-    .map(rr=>apRange(rr.id.replace('cbrow-',''),aid,ci,co));
+  const ok=!!(ci&&co&&nights(ci,co)>0);
+  const nl=ok?nightsList(ci,co):[];
   rows.forEach(r=>{
     const id=r.id.replace('cbrow-','');
     const el=document.getElementById('cbav-'+id);
     if(!el) return;
-    if(!lim.length||!ci||!co||nights(ci,co)<=0){ el.style.display='none'; el.innerHTML=''; return; }
+    if(!lim.length||!ok){ el.style.display='none'; el.innerHTML=''; return; }
     const parts=lim.map(a=>{
-      const mine=document.getElementById('cbchk-'+id+'-'+a.id)?.checked;
-      const rg=mine?apRange(id,a.id,ci,co):{from:ci,to:co};
-      if(nights(rg.from,rg.to)<=0) return '';
-      const av=addonAvailability(a.id,rg.from,rg.to,(typeof editingBkId!=='undefined'?editingBkId:null),draftOf(a.id));
-      if(!av) return '';
-      if(av.minFree<0) return `<span style="color:#c0392b;font-weight:600">🎥 ${a.name}: kurang ${-av.minFree} unit — hanya ${Math.max(0,av.minBase)} dari ${av.stock} unit tersedia di periode ini</span>`;
-      return `<span style="color:var(--text3)">🎥 ${a.name}: ${av.minBase} dari ${av.stock} unit tersedia ${mine?'di periode ini':'di tanggal ini'}</span>`;
-    });
-    el.innerHTML=parts.join('<br>');
-    el.style.display='block';
+      if(document.getElementById('cbchk-'+id+'-'+a.id)?.checked) return ''; // kotak malam di bawah sudah menjelaskan
+      let free=0;
+      nl.forEach(ds=>{
+        const used=addonUsedOnNight(a.id,ds,(typeof editingBkId!=='undefined'?editingBkId:null));
+        let taken=0; rows.forEach(rr=>{ const o=((ADDON_RESOLVED[rr.id.replace('cbrow-','')]||{})[a.id]); if(o&&o.sel[ds]) taken++; });
+        if(a.stockLimit-used-taken>0) free++;
+      });
+      return '<span style="color:'+(free===0?'#c0392b':'var(--text3)')+';font-weight:'+(free===0?600:400)+'">🎥 '+a.name+': tersedia '+free+' dari '+nl.length+' malam</span>';
+    }).filter(Boolean);
+    el.innerHTML=parts.join('<br>'); el.style.display=parts.length?'block':'none';
   });
 }
 function openAvail(){
